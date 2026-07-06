@@ -38,6 +38,9 @@ from ltx_video.utils.skip_layer_strategy import SkipLayerStrategy
 from ltx_video.models.autoencoders.latent_upsampler import LatentUpsampler
 import ltx_video.pipelines.crf_compressor as crf_compressor
 
+from diffusers.hooks import apply_group_offloading
+from accelerate.utils import send_to_device
+
 logger = logging.get_logger("LTX-Video")
 
 
@@ -244,9 +247,19 @@ def create_ltx_video_pipeline(
         text_encoder_model_name_or_path, subfolder="tokenizer"
     )
 
-    transformer = transformer.to(device)
+    # transformer = transformer.to(device)
     vae = vae.to(device)
     text_encoder = text_encoder.to(device)
+
+    onload_device = torch.device("cuda")
+    offload_device = torch.device("cpu")
+    transformer.enable_group_offload(
+        onload_device=onload_device,
+        offload_device=offload_device,
+        offload_type="leaf_level",
+        use_stream=True,
+        low_cpu_mem_usage=True,
+    )
 
     if enhance_prompt:
         prompt_enhancer_image_caption_model = AutoModelForCausalLM.from_pretrained(
@@ -507,7 +520,6 @@ def infer(config: InferenceConfig):
         prompt_enhancer_image_caption_model_name_or_path=prompt_enhancer_image_caption_model_name_or_path,
         prompt_enhancer_llm_model_name_or_path=prompt_enhancer_llm_model_name_or_path,
     )
-
     if pipeline_config.get("pipeline_type", None) == "multi-scale":
         if not spatial_upscaler_model_path:
             raise ValueError(
