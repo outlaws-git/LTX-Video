@@ -1,0 +1,48 @@
+// {
+//     // Use IntelliSense to learn about possible attributes.
+//     // Hover to view descriptions of existing attributes.
+//     // For more information, visit: https://go.microsoft.com/fwlink/?linkid=830387
+//     "version": "0.2.0",
+//     "configurations": [
+//         {
+//             "name": "Python Debugger: Current File with Arguments",
+//             "type": "debugpy",
+//             "request": "launch",
+//             "program": "${file}",
+//             "console": "integratedTerminal",
+//             "args": "${command:pickArgs}"
+//         }
+//     ]
+// }
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Python: LTX-Video Inference",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "/home/nithira/lora-video/ltx-video/inference.py",
+            "python": "/home/nithira/lora-video/ltx-video/conda/bin/python",
+            "console": "integratedTerminal",
+            "justMyCode": true,
+            "args": [
+                "--prompt",
+                "PROMPT",
+                "--conditioning_start_frames",
+                "0",
+                "--height",
+                "320",
+                "--width",
+                "320",
+                "--num_frames",
+                "10",
+                "--seed",
+                "42",
+                "--pipeline_config",
+                "configs/ltxv-13b-0.9.8-distilled.yaml"
+                // Un-comment the line below if you want to pass the image path later
+                // "--conditioning_media_paths", "IMAGE_PATH"
+            ]
+        }
+    ]
+}
