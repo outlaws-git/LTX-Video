@@ -999,48 +999,86 @@ class LTXVideoPipeline(DiffusionPipeline):
                     new_skip_block_list.append(skip_block_list[guidance_mapping[i]])
                 skip_block_list = new_skip_block_list
 
-        if enhance_prompt:
-            self.prompt_enhancer_image_caption_model = (
-                self.prompt_enhancer_image_caption_model.to(self._execution_device)
-            )
-            self.prompt_enhancer_llm_model = self.prompt_enhancer_llm_model.to(
-                self._execution_device
-            )
-
-            prompt = generate_cinematic_prompt(
-                self.prompt_enhancer_image_caption_model,
-                self.prompt_enhancer_image_caption_processor,
-                self.prompt_enhancer_llm_model,
-                self.prompt_enhancer_llm_tokenizer,
-                prompt,
-                conditioning_items,
-                max_new_tokens=text_encoder_max_tokens,
-            )
-
         # 3. Encode input prompt
-        if self.text_encoder is not None:
-            self.text_encoder = self.text_encoder.to(self._execution_device)
+        if kwargs["prompt_embeddings"]:
+            print("Using text embeddings from previous pass")
+            (
+                prompt_embeds,
+                prompt_attention_mask,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+            ) = kwargs["prompt_embeddings"][0]
 
-        (
-            prompt_embeds,
-            prompt_attention_mask,
-            negative_prompt_embeds,
-            negative_prompt_attention_mask,
-        ) = self.encode_prompt(
-            prompt,
-            True,
-            negative_prompt=negative_prompt,
-            num_images_per_prompt=num_images_per_prompt,
-            device=device,
-            prompt_embeds=prompt_embeds,
-            negative_prompt_embeds=negative_prompt_embeds,
-            prompt_attention_mask=prompt_attention_mask,
-            negative_prompt_attention_mask=negative_prompt_attention_mask,
-            text_encoder_max_tokens=text_encoder_max_tokens,
-        )
+        else:
+            # compute text embeddings:
+            print("Computing text embeddings")
 
-        if offload_to_cpu and self.text_encoder is not None:
-            self.text_encoder = self.text_encoder.cpu()
+            if enhance_prompt:
+                self.prompt_enhancer_image_caption_model = (
+                    self.prompt_enhancer_image_caption_model.to(self._execution_device)
+                )
+                self.prompt_enhancer_llm_model = self.prompt_enhancer_llm_model.to(
+                    self._execution_device
+                )
+
+                prompt = generate_cinematic_prompt(
+                    self.prompt_enhancer_image_caption_model,
+                    self.prompt_enhancer_image_caption_processor,
+                    self.prompt_enhancer_llm_model,
+                    self.prompt_enhancer_llm_tokenizer,
+                    prompt,
+                    conditioning_items,
+                    max_new_tokens=text_encoder_max_tokens,
+                )
+                if (
+                    True
+                ):  # add necessury arguments to toggle between deleting / keeping text encoder.
+                    del (
+                        self.prompt_enhancer_image_caption_model,
+                        self.prompt_enhancer_image_caption_processor,
+                        self.prompt_enhancer_llm_model,
+                        self.prompt_enhancer_llm_tokenizer,
+                    )
+                    torch.cuda.empty_cache()
+
+            if self.text_encoder is not None:
+                self.text_encoder = self.text_encoder.to(self._execution_device)
+
+            (
+                prompt_embeds,
+                prompt_attention_mask,
+                negative_prompt_embeds,
+                negative_prompt_attention_mask,
+            ) = self.encode_prompt(
+                prompt,
+                True,
+                negative_prompt=negative_prompt,
+                num_images_per_prompt=num_images_per_prompt,
+                device=device,
+                prompt_embeds=prompt_embeds,
+                negative_prompt_embeds=negative_prompt_embeds,
+                prompt_attention_mask=prompt_attention_mask,
+                negative_prompt_attention_mask=negative_prompt_attention_mask,
+                text_encoder_max_tokens=text_encoder_max_tokens,
+            )
+
+            kwargs["prompt_embeddings"].append(
+                (
+                    prompt_embeds,
+                    prompt_attention_mask,
+                    negative_prompt_embeds,
+                    negative_prompt_attention_mask,
+                )
+            )
+
+            if offload_to_cpu and self.text_encoder is not None:
+                self.text_encoder = self.text_encoder.cpu()
+
+            if (
+                True
+            ):  # add necessury arguments to toggle between deleting / keeping text encoder.
+                del self.text_encoder
+                torch.cuda.empty_cache()
 
         self.transformer = self.transformer.to(self._execution_device)
 
@@ -1305,6 +1343,11 @@ class LTXVideoPipeline(DiffusionPipeline):
             // math.prod(self.patchifier.patch_size),
         )
         if output_type != "latent":
+            if (
+                True
+            ):  # add necessury arguments to toggle between deleting / keeping text encoder.
+                del self.transformer
+                torch.cuda.empty_cache()
             if self.vae.decoder.timestep_conditioning:
                 noise = torch.randn_like(latents)
                 if not isinstance(decode_timestep, list):
@@ -1861,6 +1904,8 @@ class LTXMultiScalePipeline:
         kwargs["output_type"] = "latent"
         kwargs["width"] = downscaled_width
         kwargs["height"] = downscaled_height
+        prompt_embeddings = []
+        kwargs["prompt_embeddings"] = prompt_embeddings
         kwargs.update(**first_pass)
         result = self.video_pipeline(*args, **kwargs)
         latents = result.images
@@ -1876,6 +1921,7 @@ class LTXMultiScalePipeline:
         kwargs["output_type"] = original_output_type
         kwargs["width"] = downscaled_width * 2
         kwargs["height"] = downscaled_height * 2
+        kwargs["prompt_embeddings"] = prompt_embeddings
         kwargs.update(**second_pass)
 
         result = self.video_pipeline(*args, **kwargs)

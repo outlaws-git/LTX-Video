@@ -248,11 +248,12 @@ def create_ltx_video_pipeline(
     )
 
     # transformer = transformer.to(device)
-    vae = vae.to(device)
+    vae = vae.to("cuda").half()
     text_encoder = text_encoder.to(device)
 
     onload_device = torch.device("cuda")
     offload_device = torch.device("cpu")
+
     transformer.enable_group_offload(
         onload_device=onload_device,
         offload_device=offload_device,
