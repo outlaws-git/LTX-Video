@@ -21,11 +21,30 @@ import imageio
 import numpy as np
 import torch
 
+from diffusers.hooks import apply_group_offloading
+
 from ltx_video.models.autoencoders.causal_video_autoencoder import CausalVideoAutoencoder
-from ltx_video.models.autoencoders.vae_encode import vae_decode
+from ltx_video.models.autoencoders.vae_encode import vae_decode, get_vae_size_scale_factor
 
 
-# ── helpers ───────────────────────────────────────────────────────────────────
+# ── helpers ───────────────────────────────────────────────────────────────
+
+def _blend_v(a: torch.Tensor, b: torch.Tensor, extent: int) -> torch.Tensor:
+    """Linear crossfade along the vertical (H) axis."""
+    extent = min(a.shape[3], b.shape[3], extent)
+    for y in range(extent):
+        alpha = y / extent
+        b[:, :, :, y, :] = a[:, :, :, -extent + y, :] * (1 - alpha) + b[:, :, :, y, :] * alpha
+    return b
+
+
+def _blend_h(a: torch.Tensor, b: torch.Tensor, extent: int) -> torch.Tensor:
+    """Linear crossfade along the horizontal (W) axis."""
+    extent = min(a.shape[4], b.shape[4], extent)
+    for x in range(extent):
+        alpha = x / extent
+        b[:, :, :, :, x] = a[:, :, :, :, -extent + x] * (1 - alpha) + b[:, :, :, :, x] * alpha
+    return b
 
 def tone_map_latents(latents: torch.Tensor, compression: float) -> torch.Tensor:
     """Sigmoid-based tone-mapping identical to LTXVideoPipeline.tone_map_latents."""
@@ -44,6 +63,98 @@ def get_device() -> str:
     if torch.backends.mps.is_available():
         return "mps"
     return "cpu"
+
+
+def decode_with_spatial_tiling(
+    latents: torch.Tensor,
+    vae,
+    tile_pixel_size: int,
+    overlap_factor: float,
+    vae_per_channel_normalize: bool,
+    decode_timestep,
+) -> torch.Tensor:
+    """
+    Manually tile the spatial (H x W) latent dimensions and decode each tile.
+
+    The library's _hw_tiled_decode does NOT pass `timestep` to the decoder, causing
+    an assertion error when timestep_conditioning=True. This implementation bypasses
+    that path entirely: we split the latent, call vae_decode per tile (with correct
+    timestep), blend overlapping edges, and stitch the results.
+    """
+    _, spatial_scale, _ = get_vae_size_scale_factor(vae)
+    tile_lat_size = max(1, tile_pixel_size // spatial_scale)
+    latent_step = max(1, int(tile_lat_size * (1 - overlap_factor)))
+    blend_px = int(tile_pixel_size * overlap_factor)
+    keep_px = tile_pixel_size - blend_px
+
+    H_lat, W_lat = latents.shape[3], latents.shape[4]
+    rows = []
+    row_idx = 0
+    for i in range(0, H_lat, latent_step):
+        row = []
+        col_idx = 0
+        for j in range(0, W_lat, latent_step):
+            tile_lat = latents[:, :, :,
+                               i : i + tile_lat_size,
+                               j : j + tile_lat_size]
+            print(f"    HW tile ({row_idx},{col_idx}): latent [{i}:{i+tile_lat_size}, {j}:{j+tile_lat_size}]")
+            tile_px = vae_decode(
+                tile_lat, vae, is_video=True,
+                vae_per_channel_normalize=vae_per_channel_normalize,
+                timestep=decode_timestep,
+            ).cpu()
+            row.append(tile_px)
+            col_idx += 1
+        rows.append(row)
+        row_idx += 1
+
+    result_rows = []
+    for i, row in enumerate(rows):
+        result_row = []
+        for j, tile in enumerate(row):
+            if i > 0:
+                tile = _blend_v(rows[i - 1][j], tile, blend_px)
+            if j > 0:
+                tile = _blend_h(row[j - 1], tile, blend_px)
+            result_row.append(tile[:, :, :, :keep_px, :keep_px])
+        result_rows.append(torch.cat(result_row, dim=4))
+    return torch.cat(result_rows, dim=3)
+
+
+def decode_with_temporal_tiling(
+    latents: torch.Tensor,
+    vae,
+    chunk_size: int,
+    vae_per_channel_normalize: bool,
+    decode_timestep,
+) -> torch.Tensor:
+    """
+    Decode latents in temporal chunks to reduce peak VRAM.
+
+    The library's enable_z_tiling() accesses encoder.patch_size_t which does not
+    exist on this encoder. We split the temporal axis into chunks of `chunk_size`
+    latent frames, decode each independently, and concatenate.
+
+    Note: chunk boundaries are decoded independently so there may be slight
+    discontinuities at seams. Use a larger chunk_size to minimise this.
+    """
+    num_latent_frames = latents.shape[2]
+    chunks = []
+    start = 0
+    chunk_idx = 0
+    while start < num_latent_frames:
+        end = min(start + chunk_size, num_latent_frames)
+        chunk = latents[:, :, start:end, :, :]
+        chunk_idx += 1
+        print(f"    Temporal chunk {chunk_idx}: latent frames [{start}:{end}]")
+        chunk_images = vae_decode(
+            chunk, vae, is_video=True,
+            vae_per_channel_normalize=vae_per_channel_normalize,
+            timestep=decode_timestep,
+        )
+        chunks.append(chunk_images.cpu())
+        start = end
+    return torch.cat(chunks, dim=2)
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
@@ -108,6 +219,42 @@ def main():
         action="store_false",
         help="Disable per-channel normalisation",
     )
+    parser.add_argument(
+        "--offload",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable CPU offloading for the VAE decoder. Leaf-level modules are streamed "
+            "to GPU one at a time, reducing peak VRAM at the cost of slightly more time."
+        ),
+    )
+    parser.add_argument(
+        "--tile_hw",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable spatial (height/width) tiling during VAE decode. "
+            "Splits the spatial latent into overlapping tiles and blends seams. "
+            "Reduces peak VRAM for large resolutions."
+        ),
+    )
+    parser.add_argument(
+        "--tile_hw_size",
+        type=int,
+        default=512,
+        help="Spatial tile size in pixels (default: 512). Used when --tile_hw is set.",
+    )
+    parser.add_argument(
+        "--tile_z",
+        type=int,
+        default=0,
+        metavar="Z_SAMPLE_SIZE",
+        help=(
+            "Enable temporal tiling during VAE decode, splitting the frame axis into chunks "
+            "of this size. Must be a multiple of 8 (e.g. 8, 16, 24). "
+            "0 = disabled (default)."
+        ),
+    )
     args = parser.parse_args()
 
     device = get_device()
@@ -134,10 +281,35 @@ def main():
     # ── Load VAE ─────────────────────────────────────────────────────────────
     print(f"\nLoading VAE from checkpoint: {args.ckpt_path}")
     assert os.path.exists(args.ckpt_path), f"Checkpoint not found: {args.ckpt_path}"
-    vae = CausalVideoAutoencoder.from_pretrained(args.ckpt_path)
-    vae = vae.to(device).to(torch.bfloat16)
+    vae = CausalVideoAutoencoder.from_pretrained(args.ckpt_path, torch_dtype=torch.bfloat16)
     vae.eval()
+
+    if args.offload and device == "cuda":
+        # Keep VAE weights on CPU; stream each leaf module to GPU just-in-time.
+        # Matches the technique used for the transformer in the main pipeline.
+        print("  Applying leaf-level CPU offloading to VAE (low VRAM mode).")
+        apply_group_offloading(
+            vae,
+            onload_device=torch.device("cuda"),
+            offload_device=torch.device("cpu"),
+            offload_type="leaf_level",
+            use_stream=True,
+        )
+    else:
+        vae = vae.to(device)
+
     print("  VAE loaded and set to eval mode.")
+
+    # ── Tiling ───────────────────────────────────────────────────────────────
+    # NOTE: We do NOT call vae.enable_hw_tiling() because the library's
+    # _hw_tiled_decode() drops the `timestep` arg, breaking timestep-conditioned
+    # decoders. Spatial tiling is handled manually in decode_with_spatial_tiling().
+    if args.tile_hw:
+        print(f"  Spatial (HW) tiling enabled  (tile_size={args.tile_hw_size}px, overlap=25%).")
+    if args.tile_z > 0:
+        if args.tile_z % 8 != 0:
+            raise ValueError(f"--tile_z must be a multiple of 8, got {args.tile_z}")
+        print(f"  Temporal (Z) tiling enabled  (chunk_size={args.tile_z} latent frames).")
 
     # ── Apply tone-mapping (optional) ────────────────────────────────────────
     if args.tone_map_compression > 0.0:
@@ -170,14 +342,60 @@ def main():
     if decode_timestep is not None:
         decode_timestep = decode_timestep.to(device)
 
+    # vae.std_of_means / mean_of_means are plain buffers – they are NOT moved by
+    # group offloading (only leaf nn.Modules are streamed). Move them explicitly
+    # so un_normalize_latents can operate on the same device as the latents.
+    if hasattr(vae, "std_of_means"):
+        vae.std_of_means = vae.std_of_means.to(device)
+    if hasattr(vae, "mean_of_means"):
+        vae.mean_of_means = vae.mean_of_means.to(device)
+
     with torch.no_grad():
-        images = vae_decode(
-            latents,
-            vae,
-            is_video=True,
-            vae_per_channel_normalize=args.vae_per_channel_normalize,
-            timestep=decode_timestep,
-        )
+        if args.tile_hw and args.tile_z > 0:
+            # Both spatial and temporal tiling: iterate temporal chunks, then tile spatially
+            print(f"  Decoding with spatial+temporal tiling "
+                  f"(tile_hw={args.tile_hw_size}px, tile_z={args.tile_z} latent frames) ...")
+            temporal_chunks = []
+            start, chunk_idx = 0, 0
+            num_latent_frames = latents.shape[2]
+            while start < num_latent_frames:
+                end = min(start + args.tile_z, num_latent_frames)
+                chunk = latents[:, :, start:end, :, :]
+                chunk_idx += 1
+                print(f"  Temporal chunk {chunk_idx}: latent frames [{start}:{end}]")
+                chunk_decoded = decode_with_spatial_tiling(
+                    chunk, vae,
+                    tile_pixel_size=args.tile_hw_size,
+                    overlap_factor=0.25,
+                    vae_per_channel_normalize=args.vae_per_channel_normalize,
+                    decode_timestep=decode_timestep,
+                )
+                temporal_chunks.append(chunk_decoded.cpu())
+                start = end
+            images = torch.cat(temporal_chunks, dim=2)
+        elif args.tile_hw:
+            print(f"  Decoding with spatial tiling (tile_size={args.tile_hw_size}px) ...")
+            images = decode_with_spatial_tiling(
+                latents, vae,
+                tile_pixel_size=args.tile_hw_size,
+                overlap_factor=0.25,
+                vae_per_channel_normalize=args.vae_per_channel_normalize,
+                decode_timestep=decode_timestep,
+            )
+        elif args.tile_z > 0:
+            print(f"  Decoding in temporal chunks of {args.tile_z} latent frames ...")
+            images = decode_with_temporal_tiling(
+                latents, vae,
+                chunk_size=args.tile_z,
+                vae_per_channel_normalize=args.vae_per_channel_normalize,
+                decode_timestep=decode_timestep,
+            )
+        else:
+            images = vae_decode(
+                latents, vae, is_video=True,
+                vae_per_channel_normalize=args.vae_per_channel_normalize,
+                timestep=decode_timestep,
+            )
 
     print(f"  Decoded shape: {images.shape}  dtype: {images.dtype}")
 
