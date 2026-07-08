@@ -1,2 +1,2 @@
-/home/nithira/lora-video/ltx-video/conda/bin/python /home/nithira/lora-video/ltx-video/inference.py --prompt "PROMPT"  --height 720 --width 1280 --num_frames 80 --seed 42 --pipeline_config configs/ltxv-13b-0.9.8-distilled.yaml
-# --conditioning_media_paths IMAGE_PATH
+/home/nithira/lora-video/ltx-video/conda/bin/python /home/nithira/lora-video/ltx-video/inference.py --prompt "PROMPT"  --height 720 --width 1280 --num_frames 400 --seed 20 --pipeline_config configs/ltxv-13b-0.9.8-distilled.yaml 
+./decode.sh --offload --tile_hw

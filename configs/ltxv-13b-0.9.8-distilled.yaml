@@ -21,7 +21,8 @@ first_pass:
   skip_block_list: [42]
 
 second_pass:
-  timesteps: [0.9094, 0.7250, 0.4219]
+  # timesteps: [0.9094, 0.7250, 0.4219]
+  timesteps: [1.0000, 0.9937, 0.9875, 0.9812, 0.9750, 0.9094, 0.7250]
   guidance_scale: 1
   stg_scale: 0
   rescaling_scale: 1

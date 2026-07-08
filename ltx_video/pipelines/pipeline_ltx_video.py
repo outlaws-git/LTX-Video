@@ -1367,6 +1367,17 @@ class LTXVideoPipeline(DiffusionPipeline):
             else:
                 decode_timestep = None
             latents = self.tone_map_latents(latents, tone_map_compression_ratio)
+            torch.save(latents, "latent.pt")
+            # -----------------------
+            # This code part temporally skipped the decording process.
+
+            import sys
+
+            # Script logic finishes here
+            print("Decoding skipped part")
+            sys.exit(0)
+
+            # -----------------------
             image = vae_decode(
                 latents,
                 self.vae,

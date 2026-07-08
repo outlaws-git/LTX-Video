@@ -404,25 +404,34 @@ def main():
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     for i in range(images.shape[0]):
-        # (B, C, F, H, W) -> (F, H, W, C) in float32 [0, 1]
-        video_np = images[i].permute(1, 2, 3, 0).cpu().float().numpy()
-        video_np = np.clip(video_np, 0.0, 1.0)
-        video_np = (video_np * 255).astype(np.uint8)
-
-        num_frames, height, width = video_np.shape[:3]
+        num_frames = images.shape[2]
         suffix = f"_{i}" if images.shape[0] > 1 else ""
 
         if num_frames == 1:
-            # Single image
+            # Single image – small enough to hold in memory
+            # VAE output [-1,1] → [0,1] (matches VaeImageProcessor.denormalize)
+            frame_np = images[i, :, 0, :, :].permute(1, 2, 0).cpu().float().numpy()
+            frame_np = np.clip(frame_np * 0.5 + 0.5, 0.0, 1.0)
+            frame_np = (frame_np * 255).astype(np.uint8)
             img_path = output_path.with_stem(output_path.stem + suffix).with_suffix(".png")
-            imageio.imwrite(str(img_path), video_np[0])
+            imageio.imwrite(str(img_path), frame_np)
             print(f"  Saved image [{i}]: {img_path}")
         else:
+            # Stream frame-by-frame to avoid materializing the full video in RAM.
+            # At 960×1664 each frame is ~5 MB as float32 – manageable.
             vid_path = output_path.with_stem(output_path.stem + suffix)
+            print(f"  Writing {num_frames} frames to {vid_path} ...")
             with imageio.get_writer(str(vid_path), fps=args.frame_rate) as writer:
-                for frame in video_np:
-                    writer.append_data(frame)
+                for f in range(num_frames):
+                    # (C, H, W) → (H, W, C), float32, then denorm [-1,1]→[0,1]
+                    frame_np = images[i, :, f, :, :].permute(1, 2, 0).cpu().float().numpy()
+                    frame_np = np.clip(frame_np * 0.5 + 0.5, 0.0, 1.0)
+                    frame_np = (frame_np * 255).astype(np.uint8)
+                    writer.append_data(frame_np)
             print(f"  Saved video [{i}]: {vid_path}  ({num_frames} frames @ {args.frame_rate} fps)")
+
+    # Free the decoded tensor now that saving is done
+    del images
 
     print("\nDone.")
 
